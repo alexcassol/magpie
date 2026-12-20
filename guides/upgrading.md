@@ -1,6 +1,6 @@
 # Upgrading Magpie
 
-## From 0.8 to the next release
+## From 0.8 to 0.9
 
 Uploads now repeat some requests by themselves. No call changes its result
 shape, but two things can show up in an application or its tests:

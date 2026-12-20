@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-20
+
 Uploads that survive failures.
 
 ### Added
@@ -501,7 +503,8 @@ Origin section of the README).
   compatibility, but the whole Paper API is deprecated by Dropbox — prefer
   `Magpie.Files.Paper`
 
-[Unreleased]: https://github.com/alexcassol/magpie/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/alexcassol/magpie/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/alexcassol/magpie/releases/tag/v0.9.0
 [0.8.1]: https://github.com/alexcassol/magpie/releases/tag/v0.8.1
 [0.8.0]: https://github.com/alexcassol/magpie/releases/tag/v0.8.0
 [0.7.2]: https://github.com/alexcassol/magpie/releases/tag/v0.7.2
