@@ -38,6 +38,15 @@ Uploads that survive failures.
 - both follow the client's `:retry` setting (`retry: false` disables them) and
   emit `[:magpie, :request, :retry]`. See the upgrading guide
 
+### Documentation
+
+- tracks the December 2026 Dropbox API spec update, the only one since 0.8.1
+  to touch a wrapped route: `Magpie.Sharing.unshare_folder/3` documents the
+  new `folder_is_inside_shared_folder` and `folder_contains_shared_folder`
+  error tags. Both arrive in `%Magpie.Error{}` like any other tag; the new
+  `folder_contains_shared_folder` permission-denied reason needs no change
+- removed a leftover release note comment from the 0.8.0 entry
+
 ## [0.8.1] - 2026-11-19
 
 Tracks the August–November 2026 Dropbox API spec updates that touch routes
@@ -75,9 +84,6 @@ Magpie already wraps. No wrapped route was removed: the dropped
   `ex_doc` ~> 0.40.
 
 ## [0.8.0] - 2026-10-01
-
-<!-- Before publishing, set this date to the actual release date. A push of
-     version 0.8.0 to main can trigger the existing automatic publication. -->
 
 ### Added
 

@@ -442,6 +442,10 @@ defmodule Magpie.Sharing do
   @doc """
   Allows the owner to unshare a folder.
 
+  Dropbox refuses a folder nested with another shared folder, with the error
+  tags `folder_is_inside_shared_folder` and `folder_contains_shared_folder`
+  (December 2026 spec update).
+
   More info at: https://www.dropbox.com/developers/documentation/http/documentation#sharing-unshare_folder
   """
   def unshare_folder(client, shared_folder_id, leave_a_copy \\ false) do
