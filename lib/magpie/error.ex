@@ -100,7 +100,8 @@ defmodule Magpie.Error do
   def required_scope(%__MODULE__{
         body: %{"error" => %{".tag" => "missing_scope", "required_scope" => scope}}
       })
-      when is_binary(scope), do: scope
+      when is_binary(scope),
+      do: scope
 
   def required_scope(_), do: nil
 
@@ -173,6 +174,84 @@ defmodule Magpie.Error do
     do: tagged?(error, "upload_traffic_limit_reached")
 
   def upload_traffic_limit?(_), do: false
+
+  @doc """
+  Returns whether Dropbox refused a write because too many writes were already
+  running in the same account or shared folder (`too_many_write_operations`).
+
+  The write did not happen, so repeating it is safe. Magpie's upload flows
+  already do so; `Magpie.Storage.put_many/3` with `commit: :batch` avoids most
+  of the contention in the first place.
+  """
+  @spec too_many_write_operations?(term()) :: boolean()
+  def too_many_write_operations?(%__MODULE__{} = error),
+    do: tagged?(error, "too_many_write_operations")
+
+  def too_many_write_operations?(_), do: false
+
+  @doc """
+  Returns the offset Dropbox expects next for an upload session when the error
+  is an `incorrect_offset` rejection from `upload_session/append_v2` or
+  `upload_session/finish`, and `nil` for any other error.
+
+  Dropbox answers this way when an earlier request was processed but its
+  response never arrived.
+
+      iex> body = %{"error" => %{".tag" => "incorrect_offset", "correct_offset" => 8}}
+      iex> Magpie.Error.correct_offset(Magpie.Error.new(409, body))
+      8
+
+  """
+  @spec correct_offset(term()) :: non_neg_integer() | nil
+  def correct_offset(error) do
+    case upload_session_error(error) do
+      {:incorrect_offset, offset} -> offset
+      _ -> nil
+    end
+  end
+
+  @doc false
+  # What an error says about the upload session itself, whether it came from
+  # append (the lookup error is the error) or from finish (it is wrapped in
+  # `lookup_failed`).
+  def upload_session_error(%__MODULE__{status: 409, body: %{"error" => error}}),
+    do: session_lookup(error)
+
+  def upload_session_error(_), do: nil
+
+  defp session_lookup(%{".tag" => "lookup_failed", "lookup_failed" => lookup}),
+    do: session_lookup(lookup)
+
+  defp session_lookup(%{".tag" => "incorrect_offset", "correct_offset" => offset})
+       when is_integer(offset) and offset >= 0,
+       do: {:incorrect_offset, offset}
+
+  defp session_lookup(%{".tag" => "not_found"}), do: :not_found
+  defp session_lookup(%{".tag" => "closed"}), do: :closed
+  defp session_lookup(_), do: nil
+
+  @doc false
+  # Builds the error of one entry of a batch result, whose failure arrives as
+  # a tagged union inside a successful response instead of as an HTTP error.
+  def from_failure(failure, endpoint) do
+    summary = (failure |> tag_path() |> Enum.join("/")) <> "/.."
+
+    %__MODULE__{
+      status: 409,
+      body: %{"error" => failure, "error_summary" => summary},
+      summary: summary,
+      endpoint: endpoint
+    }
+  end
+
+  defp tag_path(%{".tag" => tag} = union) do
+    case Map.get(union, tag) do
+      %{".tag" => _} = nested -> [tag | tag_path(nested)]
+      _ -> [tag]
+    end
+  end
+
+  defp tag_path(_), do: ["other"]
 
   @doc "Returns whether Dropbox rate-limited the request."
   @spec rate_limited?(term()) :: boolean()

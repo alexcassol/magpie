@@ -1,5 +1,26 @@
 # Upgrading Magpie
 
+## From 0.8 to the next release
+
+Uploads now repeat some requests by themselves. No call changes its result
+shape, but two things can show up in an application or its tests:
+
+- A failed upload can take longer to return. A chunk of an upload session is
+  sent again after a timeout, a lost connection, 429 or 5xx, and a commit is
+  repeated when Dropbox refused it with a rate limit or
+  `too_many_write_operations`. The waits use the client's retry policy: up to
+  three retries with exponential backoff by default. Pass
+  `retry: [max_retries: 1]` or `retry: false` to the client, or
+  `request: [retry: false]` to one `Storage` call, to shorten or disable them.
+- A test that stubs a failing `upload_session/append_v2` or a rate-limited
+  `/files/upload` now sees that request more than once. Build the test client
+  with `retry: false` to keep one request per step, or with
+  `retry: [delay: 0]` to exercise the retries without waiting.
+
+`Storage.put_many/3` behaves as before unless you pass `commit: :batch`, which
+is the better choice whenever many files go to the same account: see
+[Many files at once](configuration.md#many-files-at-once).
+
 ## From 0.8.0 to 0.8.1
 
 This patch follows the August–November 2026 Dropbox API spec updates. No code

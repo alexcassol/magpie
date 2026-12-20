@@ -27,6 +27,10 @@ defmodule Magpie.Storage do
     * `{:stream, enumerable}` always uses an upload session, buffering no more
       than one configured chunk between requests.
 
+  Large `{:file, path}` uploads can continue after a restart from a saved
+  `Magpie.UploadCheckpoint`, and `put_many/3` can commit a whole batch in one
+  request with `commit: :batch`.
+
   Paths are Dropbox paths, not S3 bucket/key pairs. Temporary download URLs
   expire according to Dropbox's rules (normally after four hours).
 
@@ -40,12 +44,16 @@ defmodule Magpie.Storage do
   alias Magpie.Error
   alias Magpie.Files
   alias Magpie.Files.ListFolder
+  alias Magpie.Files.UploadSession
   alias Magpie.Metadata
+  alias Magpie.Retry
 
   @type source :: {:file, Path.t()} | {:binary, iodata()} | {:stream, Enumerable.t()}
   @type result(value) :: {:ok, value} | {:error, Exception.t() | File.posix()}
 
-  @batch_options [:max_concurrency, :timeout, :on_progress]
+  @batch_options Magpie.Options.batch_keys()
+  @finish_batch "/files/upload_session/finish_batch_v2"
+  @finish_batch_limit 1000
 
   @doc """
   Uploads a file, binary/iodata value, or stream to `key`.
@@ -64,45 +72,58 @@ defmodule Magpie.Storage do
   The default is `mode: "add", autorename: true`, which can create another
   file when the path exists. Use `mode: "overwrite"` to replace content,
   or `if_rev: revision` for a conditional update.
+
+  A `{:file, path}` larger than `:session_threshold` can continue after a
+  crash or a restart: `:on_checkpoint` receives a `Magpie.UploadCheckpoint`
+  as the upload advances, and `:resume` takes the one you saved. See
+  `Magpie.Files.upload_file/4` for what is retried and what is verified.
   """
   @spec put(Magpie.Client.t(), binary(), source(), keyword()) ::
           result(Magpie.FileMetadata.t())
           | {:ok, :unchanged, Magpie.FileMetadata.t()}
   def put(client, key, source, opts \\ []) do
+    {client, opts} = prepare_put(client, source, opts)
+    safely(fn -> do_put(client, key, source, opts) end)
+  end
+
+  defp prepare_put(client, source, opts) do
     {client, opts} = prepare(client, opts, :put)
     validate_progress!(opts)
     write_mode(opts)
+    unless match?({:file, _}, source), do: Magpie.Options.no_resume!(opts)
 
     opts =
       if Keyword.has_key?(opts, :if_rev),
         do: Keyword.put(opts, :skip_unchanged, false),
         else: opts
 
-    safely(fn -> do_put(client, key, source, opts) end)
+    {client, opts}
   end
 
-  defp do_put(client, key, {:file, path} = source, opts) do
-    put_with_hash(client, key, source, opts, fn ->
+  defp do_put(client, key, source, opts, upload \\ &upload_source/4)
+
+  defp do_put(client, key, {:file, path} = source, opts, upload) do
+    put_with_hash(client, key, source, opts, upload, fn ->
       Metadata.content_hash(Magpie.Utils.file_stream(path, 65_536))
     end)
   end
 
-  defp do_put(client, key, {:binary, data} = source, opts) do
-    put_with_hash(client, key, source, opts, fn ->
+  defp do_put(client, key, {:binary, data} = source, opts, upload) do
+    put_with_hash(client, key, source, opts, upload, fn ->
       data |> IO.iodata_to_binary() |> Metadata.content_hash()
     end)
   end
 
-  defp do_put(client, key, {:stream, enumerable}, opts) do
+  defp do_put(client, key, {:stream, _enumerable} = source, opts, upload) do
     if Keyword.get(opts, :skip_unchanged, false) do
       raise ArgumentError,
             ":skip_unchanged is not supported for streams because they cannot be read twice"
     end
 
-    Files.upload_stream(client, key, enumerable, Keyword.delete(opts, :skip_unchanged))
+    upload.(client, key, source, Keyword.delete(opts, :skip_unchanged))
   end
 
-  defp do_put(_client, _key, _source, _opts) do
+  defp do_put(_client, _key, _source, _opts, _upload) do
     raise ArgumentError,
           "expected source to be {:file, path}, {:binary, iodata}, or {:stream, enumerable}, received an unsupported source"
   end
@@ -348,19 +369,187 @@ defmodule Magpie.Storage do
   Uploads several `{key, source}` or `{key, source, options}` entries concurrently.
 
   Results keep input order and each item is isolated as `{key, result}`. Batch
-  options are `:max_concurrency`, `:timeout` and a two-argument
+  options are `:max_concurrency`, `:timeout`, `:commit` and a two-argument
   `:on_progress` callback receiving `(key, result)`; remaining options are
   passed to every upload.
+
+  ## Committing the whole batch at once
+
+  Dropbox takes a lock on the account (or shared folder) for every file it
+  commits. With the default `commit: :each`, every upload commits by itself,
+  so concurrent uploads compete for that lock and Dropbox answers some of them
+  with `too_many_write_operations`; Magpie repeats those, at the cost of
+  waiting.
+
+  `commit: :batch` avoids the contention: the bytes of every entry are sent
+  concurrently into upload sessions, and all files are then committed by a
+  single request.
+
+      {:ok, results} =
+        Magpie.Storage.put_many(client, entries, commit: :batch, mode: "overwrite")
+
+  Each result is the same as with `commit: :each`, with these differences:
+
+    * files appear in Dropbox together, when the commit runs, and
+      `:on_progress` is called for each entry after it;
+    * `:timeout` bounds the transfer of one entry's bytes, not the commit;
+    * a per-entry `request: [...]` applies to that entry's transfer; the
+      commit uses the batch's own `request: [...]`;
+    * `:resume` and `:on_checkpoint` are not supported.
+
+  Sending the bytes can be repeated safely after a lost response. The commit
+  is repeated only for entries Dropbox reported as not written. When the
+  response to the commit itself is lost, every entry in it returns that error,
+  since Magpie cannot tell which files were written.
   """
   def put_many(client, entries, opts \\ []) when is_list(entries) do
     Magpie.Options.batch!(:put, opts)
+    {commit, opts} = Keyword.pop(opts, :commit, :each)
     common_opts = Keyword.drop(opts, @batch_options)
+    if commit == :batch, do: Magpie.Options.no_resume!(common_opts, "without commit: :batch")
 
-    batch(entries, opts, :put, fn entry ->
-      {key, source, item_opts} = put_entry(entry)
-      {key, put(client, key, source, Keyword.merge(common_opts, item_opts))}
+    case commit do
+      :each ->
+        batch(entries, opts, :put, fn entry ->
+          {key, source, item_opts} = put_entry(entry)
+          {key, put(client, key, source, Keyword.merge(common_opts, item_opts))}
+        end)
+
+      :batch ->
+        put_many_batch(client, entries, opts, common_opts)
+    end
+  end
+
+  defp put_many_batch(client, entries, opts, common_opts) do
+    callback = progress_callback(opts)
+    {commit_client, _opts} = prepare(client, Keyword.take(common_opts, [:request]), :put)
+
+    {:ok, staged} =
+      batch(entries, Keyword.delete(opts, :on_progress), :put, fn entry ->
+        {key, source, item_opts} = put_entry(entry)
+        {key, stage(client, key, source, Keyword.merge(common_opts, item_opts))}
+      end)
+
+    results = commit_staged(commit_client, staged)
+    if callback, do: Enum.each(results, fn {key, result} -> callback.(key, result) end)
+    {:ok, results}
+  end
+
+  # Sends one entry's bytes into a closed upload session. Entries that need no
+  # commit (unchanged content, failures) already carry their final result.
+  defp stage(client, key, source, opts) do
+    Magpie.Options.no_resume!(opts, "without commit: :batch")
+    {client, opts} = prepare_put(client, source, opts)
+
+    safely(fn ->
+      do_put(client, key, source, opts, fn client, key, source, opts ->
+        with {:ok, session} <- Files.stage_upload(client, key, source, opts) do
+          entry = %{
+            "cursor" => %{"session_id" => session.session_id, "offset" => session.offset},
+            "commit" => Files.commit_info(key, opts)
+          }
+
+          {:staged, %{key: key, entry: entry, content_hash: session.content_hash}}
+        end
+      end)
     end)
   end
+
+  defp commit_staged(client, staged) do
+    indexed = Enum.with_index(staged)
+
+    committed =
+      for({{_key, {:staged, item}}, index} <- indexed, do: {index, item})
+      |> Enum.chunk_every(@finish_batch_limit)
+      |> Enum.flat_map(&commit_chunk(client, &1, 0))
+      |> Map.new()
+
+    Enum.map(indexed, fn
+      {{key, {:staged, _item}}, index} -> {key, Map.fetch!(committed, index)}
+      {{key, result}, _index} -> {key, result}
+    end)
+  end
+
+  # One commit request at a time: Dropbox runs a batch under a single lock,
+  # and two batches for the same account would compete for it.
+  defp commit_chunk(client, items, round) do
+    entries = Enum.map(items, fn {_index, item} -> item.entry end)
+
+    case safely(fn -> finish_batch(client, entries) end) do
+      {:ok, outcomes} when length(outcomes) == length(items) ->
+        results =
+          Enum.zip_with(items, outcomes, fn {index, item}, outcome ->
+            {index, item, batch_outcome(outcome, item)}
+          end)
+
+        {refused, settled} =
+          Enum.split_with(results, fn {_index, _item, result} ->
+            match?({:error, %Error{}}, result) and
+              Error.too_many_write_operations?(elem(result, 1))
+          end)
+
+        settled(settled) ++ commit_refused(client, refused, round)
+
+      {:ok, outcomes} ->
+        error = %Error{status: 200, body: %{"entries" => outcomes}, endpoint: @finish_batch}
+        Enum.map(items, fn {index, _item} -> {index, {:error, error}} end)
+
+      {:error, error} ->
+        Enum.map(items, fn {index, _item} -> {index, {:error, error}} end)
+    end
+  end
+
+  defp settled(results), do: Enum.map(results, fn {index, _item, result} -> {index, result} end)
+
+  defp commit_refused(_client, [], _round), do: []
+
+  # Dropbox did not write these entries and their sessions still hold the
+  # bytes, so only the commit is repeated.
+  defp commit_refused(client, [{_index, _item, {:error, error}} | _] = refused, round) do
+    case Retry.pause(client, @finish_batch, error, round) do
+      :ok ->
+        refused
+        |> Enum.map(fn {index, item, _result} -> {index, item} end)
+        |> then(&commit_chunk(client, &1, round + 1))
+
+      :halt ->
+        settled(refused)
+    end
+  end
+
+  defp finish_batch(client, entries) do
+    result =
+      Retry.run(client, @finish_batch, :rejected, fn _retries ->
+        UploadSession.finish_batch(client, entries)
+      end)
+
+    case result do
+      {:ok, %{"entries" => outcomes}} when is_list(outcomes) -> {:ok, outcomes}
+      {:ok, other} -> {:error, %Error{status: 200, body: other, endpoint: @finish_batch}}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp batch_outcome(%{".tag" => "success"} = entry, item) do
+    metadata = entry |> Map.delete(".tag") |> Metadata.decode(:file)
+
+    case {item.content_hash, metadata} do
+      {nil, _} ->
+        {:ok, metadata}
+
+      {expected, %Magpie.FileMetadata{content_hash: expected}} ->
+        {:ok, metadata}
+
+      {expected, %Magpie.FileMetadata{content_hash: actual}} ->
+        {:error, %Magpie.IntegrityError{path: item.key, expected: expected, actual: actual}}
+    end
+  end
+
+  defp batch_outcome(%{".tag" => "failure", "failure" => failure}, _item),
+    do: {:error, Error.from_failure(failure, @finish_batch)}
+
+  defp batch_outcome(other, _item),
+    do: {:error, %Error{status: 200, body: other, endpoint: @finish_batch}}
 
   @doc """
   Deletes several keys concurrently while preserving input order and isolating failures.
@@ -374,7 +563,7 @@ defmodule Magpie.Storage do
     batch(keys, opts, :delete, fn key -> {key, delete(client, key, delete_opts)} end)
   end
 
-  defp put_with_hash(client, key, source, opts, hash_fun) do
+  defp put_with_hash(client, key, source, opts, upload, hash_fun) do
     needs_hash = Keyword.get(opts, :verify, false) or Keyword.get(opts, :skip_unchanged, false)
     expected_hash = if needs_hash, do: hash_fun.()
 
@@ -388,7 +577,7 @@ defmodule Magpie.Storage do
             do: Keyword.put(opts, :expected_hash, expected_hash),
             else: opts
 
-        upload_source(client, key, source, opts)
+        upload.(client, key, source, Keyword.delete(opts, :skip_unchanged))
 
       {:error, _} = error ->
         error
@@ -413,10 +602,13 @@ defmodule Magpie.Storage do
   end
 
   defp upload_source(client, key, {:file, path}, opts),
-    do: Files.upload_file(client, key, path, Keyword.delete(opts, :skip_unchanged))
+    do: Files.upload_file(client, key, path, opts)
 
   defp upload_source(client, key, {:binary, data}, opts),
-    do: Files.upload_data(client, key, data, Keyword.delete(opts, :skip_unchanged))
+    do: Files.upload_data(client, key, data, opts)
+
+  defp upload_source(client, key, {:stream, enumerable}, opts),
+    do: Files.upload_stream(client, key, enumerable, opts)
 
   defp put_entry({key, source}), do: {key, source, []}
   defp put_entry({key, source, opts}) when is_list(opts), do: {key, source, opts}

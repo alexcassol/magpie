@@ -15,6 +15,8 @@ defmodule Magpie.Files do
   alias Magpie.IntegrityError
   alias Magpie.Files.UploadSession
   alias Magpie.Metadata
+  alias Magpie.Retry
+  alias Magpie.UploadCheckpoint
 
   # Dropbox rejects single-request uploads above 150 MiB
   @session_threshold 150 * 1024 * 1024
@@ -295,6 +297,27 @@ defmodule Magpie.Files do
     * `:mute` — default `false`
     * `:verify` — compare the returned Dropbox content hash with the local file
     * `:progress` — a callback receiving `(transferred, total)` byte counts
+    * `:on_checkpoint` — a one-argument callback receiving a
+      `Magpie.UploadCheckpoint` each time more of an upload session is safely
+      stored
+    * `:resume` — a `Magpie.UploadCheckpoint` saved by an earlier attempt, or
+      `nil`
+
+  ## Surviving failures
+
+  Inside an upload session, a chunk whose response was lost is sent again and
+  reconciled against the offset Dropbox reports, so a timeout in the middle of
+  a large file neither fails the upload nor duplicates bytes. A commit Dropbox
+  refused with a rate limit or `too_many_write_operations` is repeated; a
+  commit whose response was lost is not, because it may have happened. These
+  retries follow the client's `:retry` setting.
+
+  With `:resume`, an upload interrupted by a crash or a restart continues from
+  the bytes Dropbox already holds, provided the checkpoint still matches the
+  destination and the local file's size and modification time. A resumed
+  upload is verified against the local file's content hash unless
+  `verify: false` is given. Files at or below `:session_threshold` go in one
+  request and have nothing to resume.
 
   ## Example
 
@@ -307,32 +330,31 @@ defmodule Magpie.Files do
     opts = Keyword.put(opts, :transfer_path, path)
     threshold = Keyword.get(opts, :session_threshold, @session_threshold)
 
-    case File.stat(local_path) do
+    case File.stat(local_path, time: :posix) do
       {:ok, %File.Stat{size: size}} when size <= threshold ->
         opts = Keyword.put(opts, :transfer_size, size)
 
-        upload(
-          client,
-          path,
-          local_path,
-          write_mode(opts),
-          Keyword.get(opts, :autorename, true),
-          Keyword.get(opts, :mute, false)
-        )
-        |> notify_upload_progress(opts, size)
-        |> verify_known_hash(path, opts, fn ->
-          Metadata.content_hash(Magpie.Utils.file_stream(local_path, 65_536))
+        client
+        |> Retry.run("/files/upload", :rejected, fn _retries ->
+          upload(
+            client,
+            path,
+            local_path,
+            write_mode(opts),
+            Keyword.get(opts, :autorename, true),
+            Keyword.get(opts, :mute, false)
+          )
         end)
+        |> notify_upload_progress(opts, size)
+        |> verify_known_hash(path, opts, fn -> file_hash(local_path) end)
 
-      {:ok, %File.Stat{size: size}} ->
-        opts = Keyword.put(opts, :transfer_size, size)
-
-        upload_via_session(
-          client,
-          path,
-          Magpie.Utils.file_stream(local_path, chunk_size(opts)),
+      {:ok, %File.Stat{size: size, mtime: mtime}} ->
+        opts =
           opts
-        )
+          |> Keyword.put(:transfer_size, size)
+          |> Keyword.put(:checkpoint_file, {size, mtime})
+
+        upload_large_file(client, path, local_path, opts)
 
       {:error, reason} ->
         {:error, reason}
@@ -353,13 +375,17 @@ defmodule Magpie.Files do
           | {:error, Magpie.Error.t() | Magpie.IntegrityError.t()}
   def upload_data(client, path, data, opts \\ []) do
     Magpie.Options.upload!(opts)
+    Magpie.Options.no_resume!(opts)
     opts = Keyword.put(opts, :transfer_path, path)
     threshold = Keyword.get(opts, :session_threshold, @session_threshold)
     size = IO.iodata_length(data)
     opts = Keyword.put(opts, :transfer_size, size)
 
     if size <= threshold do
-      upload_data_once(client, path, data, opts)
+      client
+      |> Retry.run("/files/upload", :rejected, fn _retries ->
+        upload_data_once(client, path, data, opts)
+      end)
       |> notify_upload_progress(opts, size)
       |> verify_known_hash(path, opts, fn -> Metadata.content_hash(IO.iodata_to_binary(data)) end)
     else
@@ -387,6 +413,7 @@ defmodule Magpie.Files do
           | {:error, Magpie.Error.t() | Magpie.IntegrityError.t()}
   def upload_stream(client, path, enumerable, opts \\ []) do
     Magpie.Options.upload!(opts)
+    Magpie.Options.no_resume!(opts)
     opts = Keyword.put(opts, :transfer_path, path)
     upload_via_session(client, path, enumerable, opts)
   end
@@ -402,46 +429,262 @@ defmodule Magpie.Files do
     |> Metadata.map_ok(&Metadata.decode(&1, :file))
   end
 
-  defp upload_via_session(client, path, enumerable, opts) do
-    chunk_size = chunk_size(opts)
-    commit = commit(path, opts)
-    hash_state = if Keyword.get(opts, :verify, false), do: ContentHash.new(), else: nil
+  @doc false
+  # Uploads `source` into an upload session and closes it without committing,
+  # so `Magpie.Storage.put_many/3` can commit many files in one request.
+  # Every request made here can be repeated safely after a lost response.
+  def stage_upload(client, path, source, opts) do
+    opts = Keyword.put(opts, :transfer_path, path)
 
-    with {:ok, %{"session_id" => session_id}} <- UploadSession.start_data(client, "") do
-      enumerable
-      |> Enum.reduce_while({:ok, 0, <<>>, hash_state}, fn piece,
-                                                          {:ok, offset, buffer, hash_state} ->
-        piece = chunk_to_binary(piece)
-        data = buffer <> piece
-        {chunks, rest} = split_full_chunks(data, chunk_size)
-        hash_state = update_hash(hash_state, piece)
-
-        case append_chunks(chunks, client, session_id, offset, opts) do
-          {:ok, next_offset} -> {:cont, {:ok, next_offset, rest, hash_state}}
-          {:error, _} = error -> {:halt, error}
-        end
-      end)
-      |> finish_session(client, session_id, commit, path, opts)
+    with {:ok, staged} <- staged_source(source, chunk_size(opts)) do
+      stage(client, staged, opts)
     end
   end
 
-  defp finish_session({:ok, offset, tail, hash_state}, client, session_id, commit, path, opts) do
-    result = UploadSession.finish_data(client, session_id, offset, commit, tail)
-    transferred = offset + byte_size(tail)
+  @doc false
+  def commit_info(path, opts), do: commit(path, opts)
+
+  defp staged_source({:binary, data}, chunk_size) do
+    binary = IO.iodata_to_binary(data)
+
+    if byte_size(binary) <= chunk_size,
+      do: {:ok, {:whole, binary}},
+      else: {:ok, {:chunks, binary_chunks(binary, chunk_size), byte_size(binary)}}
+  end
+
+  defp staged_source({:file, local_path}, chunk_size) do
+    case File.stat(local_path) do
+      {:ok, %File.Stat{size: size}} when size <= chunk_size ->
+        with {:ok, binary} <- File.read(local_path), do: {:ok, {:whole, binary}}
+
+      {:ok, %File.Stat{size: size}} ->
+        {:ok, {:chunks, Magpie.Utils.file_stream(local_path, chunk_size), size}}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp staged_source({:stream, enumerable}, _chunk_size), do: {:ok, {:chunks, enumerable, nil}}
+
+  defp stage(client, {:whole, binary}, opts) do
+    size = byte_size(binary)
+    opts = Keyword.put(opts, :transfer_size, size)
+
+    with {:ok, session_id} <- start_session(client, binary, true) do
+      notify_progress(opts, size)
+      {:ok, staged(session_id, size, opts, fn -> Metadata.content_hash(binary) end)}
+    end
+  end
+
+  defp stage(client, {:chunks, enumerable, size}, opts) do
+    opts = Keyword.put(opts, :transfer_size, size)
+    hash_state = session_hash_state(opts)
+
+    with {:ok, session_id} <- start_session(client, "", false),
+         {:ok, offset, tail, hash_state} <-
+           append_stream(client, session_id, 0, enumerable, hash_state, opts, true),
+         {:ok, session_id, total} <- close_session(client, session_id, offset, tail, opts) do
+      {:ok, staged(session_id, total, opts, fn -> ContentHash.finalize(hash_state) end)}
+    end
+  end
+
+  defp staged(session_id, offset, opts, hash_fun) do
+    content_hash =
+      if Keyword.get(opts, :verify, false),
+        do: Keyword.get_lazy(opts, :expected_hash, hash_fun)
+
+    %{session_id: session_id, offset: offset, content_hash: content_hash}
+  end
+
+  # An empty stream leaves nothing to append: a closed empty session replaces
+  # the open one, which Dropbox discards by itself.
+  defp close_session(client, _session_id, 0, <<>>, _opts) do
+    with {:ok, session_id} <- start_session(client, "", true), do: {:ok, session_id, 0}
+  end
+
+  defp close_session(client, session_id, offset, tail, opts) do
+    with {:ok, _} <- append_chunk(client, session_id, offset, tail, true) do
+      total = offset + byte_size(tail)
+      notify_progress(opts, total)
+      {:ok, session_id, total}
+    end
+  end
+
+  defp upload_large_file(client, path, local_path, opts) do
+    {size, mtime} = Keyword.fetch!(opts, :checkpoint_file)
+
+    case Keyword.get(opts, :resume) do
+      %UploadCheckpoint{} = checkpoint ->
+        if UploadCheckpoint.matches?(checkpoint, path, size, mtime),
+          do: resume_file(client, path, local_path, checkpoint, resumed(opts, local_path)),
+          else: upload_fresh_file(client, path, local_path, opts)
+
+      nil ->
+        upload_fresh_file(client, path, local_path, opts)
+    end
+  end
+
+  defp upload_fresh_file(client, path, local_path, opts) do
+    stream = Magpie.Utils.file_stream(local_path, chunk_size(opts))
+    upload_via_session(client, path, stream, opts)
+  end
+
+  # Bytes sent before the interruption cannot be checked one by one, so a
+  # resumed upload is compared with the whole local file unless the caller
+  # turned verification off.
+  defp resumed(opts, local_path) do
+    if Keyword.get(opts, :verify, true) do
+      opts
+      |> Keyword.put(:verify, true)
+      |> Keyword.put_new_lazy(:expected_hash, fn -> file_hash(local_path) end)
+    else
+      opts
+    end
+  end
+
+  defp resume_file(client, path, local_path, checkpoint, opts, reseeks \\ 1) do
+    %UploadCheckpoint{session_id: session_id, offset: offset, size: size} = checkpoint
+    stream = file_stream_from(local_path, offset, chunk_size(opts))
+
+    result =
+      with {:ok, next_offset, tail, _} <-
+             append_stream(client, session_id, offset, stream, nil, opts) do
+        finish_session(client, session_id, next_offset, tail, nil, path, opts)
+      end
+
+    case session_state(result) do
+      # The checkpoint was saved before Dropbox's answer to a later chunk
+      # arrived: continue from where the session really is.
+      {:incorrect_offset, correct} when correct <= size and reseeks > 0 ->
+        checkpoint = %{checkpoint | offset: correct}
+        resume_file(client, path, local_path, checkpoint, opts, reseeks - 1)
+
+      :not_found ->
+        upload_fresh_file(client, path, local_path, opts)
+
+      :closed ->
+        already_committed(client, path, local_path, opts)
+
+      _ ->
+        result
+    end
+  end
+
+  defp session_state({:error, %Magpie.Error{} = error}),
+    do: Magpie.Error.upload_session_error(error)
+
+  defp session_state(_), do: nil
+
+  # A closed session means an earlier commit reached Dropbox although its
+  # response was lost. When the destination holds the local content there is
+  # nothing left to do.
+  defp already_committed(client, path, local_path, opts) do
+    expected = Keyword.get_lazy(opts, :expected_hash, fn -> file_hash(local_path) end)
+
+    case get_metadata(client, path) do
+      {:ok, %Magpie.FileMetadata{content_hash: ^expected} = metadata} -> {:ok, metadata}
+      _ -> upload_fresh_file(client, path, local_path, opts)
+    end
+  end
+
+  defp file_stream_from(local_path, offset, chunk_size) do
+    Stream.resource(
+      fn ->
+        io = File.open!(local_path, [:read, :binary, :raw])
+        {:ok, _} = :file.position(io, offset)
+        io
+      end,
+      fn io ->
+        case :file.read(io, chunk_size) do
+          {:ok, data} -> {[data], io}
+          :eof -> {:halt, io}
+          {:error, reason} -> raise File.Error, reason: reason, action: "read", path: local_path
+        end
+      end,
+      &File.close/1
+    )
+  end
+
+  defp file_hash(local_path),
+    do: Metadata.content_hash(Magpie.Utils.file_stream(local_path, 65_536))
+
+  defp upload_via_session(client, path, enumerable, opts) do
+    hash_state = session_hash_state(opts)
+
+    with {:ok, session_id} <- start_session(client, "", false),
+         :ok <- checkpoint(opts, session_id, 0),
+         {:ok, offset, tail, hash_state} <-
+           append_stream(client, session_id, 0, enumerable, hash_state, opts) do
+      finish_session(client, session_id, offset, tail, hash_state, path, opts)
+    end
+  end
+
+  defp session_hash_state(opts) do
+    if Keyword.get(opts, :verify, false) and not Keyword.has_key?(opts, :expected_hash),
+      do: ContentHash.new()
+  end
+
+  # Starting a session commits nothing, so it can always be repeated.
+  defp start_session(client, data, close) do
+    result =
+      Retry.run(client, "/files/upload_session/start", :idempotent, fn _retries ->
+        UploadSession.start_data(client, data, close)
+      end)
+
+    with {:ok, %{"session_id" => session_id}} <- result, do: {:ok, session_id}
+  end
+
+  # `hold_back` keeps the last chunk out of the session, for a caller that
+  # still has to send it with a closing request.
+  defp append_stream(client, session_id, offset, enumerable, hash_state, opts, hold_back \\ false) do
+    chunk_size = chunk_size(opts)
+
+    Enum.reduce_while(enumerable, {:ok, offset, <<>>, hash_state}, fn piece,
+                                                                      {:ok, offset, buffer,
+                                                                       hash_state} ->
+      piece = chunk_to_binary(piece)
+      {chunks, rest} = split_full_chunks(buffer <> piece, chunk_size, hold_back)
+      hash_state = update_hash(hash_state, piece)
+
+      case append_chunks(chunks, client, session_id, offset, opts) do
+        {:ok, next_offset} -> {:cont, {:ok, next_offset, rest, hash_state}}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp finish_session(client, session_id, offset, tail, hash_state, path, opts) do
+    commit = commit(path, opts)
+    tail_size = byte_size(tail)
+
+    # A refused commit may still have stored the tail: Dropbox then reports
+    # the offset past it, and the commit is repeated without the bytes.
+    result =
+      Retry.run(client, "/files/upload_session/finish", :rejected, fn retries ->
+        case UploadSession.finish_data(client, session_id, offset, commit, tail) do
+          {:error, %Magpie.Error{} = error} = failure when retries > 0 and tail_size > 0 ->
+            if Magpie.Error.correct_offset(error) == offset + tail_size,
+              do: UploadSession.finish_data(client, session_id, offset + tail_size, commit, ""),
+              else: failure
+
+          other ->
+            other
+        end
+      end)
 
     result
-    |> notify_upload_progress(opts, transferred)
+    |> notify_upload_progress(opts, offset + tail_size)
     |> verify_hash(path, opts, hash_state)
   end
 
-  defp finish_session(error, _client, _session_id, _commit, _path, _opts), do: error
-
   defp append_chunks(chunks, client, session_id, offset, opts) do
     Enum.reduce_while(chunks, {:ok, offset}, fn chunk, {:ok, current_offset} ->
-      case UploadSession.append_data(client, session_id, current_offset, chunk) do
+      case append_chunk(client, session_id, current_offset, chunk, false) do
         {:ok, _} ->
           next_offset = current_offset + byte_size(chunk)
           notify_progress(opts, next_offset)
+          checkpoint(opts, session_id, next_offset)
           {:cont, {:ok, next_offset}}
 
         {:error, _} = error ->
@@ -450,14 +693,54 @@ defmodule Magpie.Files do
     end)
   end
 
-  defp split_full_chunks(data, chunk_size), do: split_full_chunks(data, chunk_size, [])
+  # A chunk sent again after a lost response is recognised by the session
+  # itself: Dropbox already expects the offset right after it, or reports the
+  # session closed when the chunk was the closing one.
+  defp append_chunk(client, session_id, offset, chunk, close) do
+    next_offset = offset + byte_size(chunk)
 
-  defp split_full_chunks(data, chunk_size, chunks) when byte_size(data) >= chunk_size do
-    <<chunk::binary-size(^chunk_size), rest::binary>> = data
-    split_full_chunks(rest, chunk_size, [chunk | chunks])
+    Retry.run(client, "/files/upload_session/append_v2", :idempotent, fn retries ->
+      case UploadSession.append_data(client, session_id, offset, chunk, close) do
+        {:error, %Magpie.Error{} = error} = failure when retries > 0 ->
+          if landed?(Magpie.Error.upload_session_error(error), next_offset, close),
+            do: {:ok, nil},
+            else: failure
+
+        other ->
+          other
+      end
+    end)
   end
 
-  defp split_full_chunks(rest, _chunk_size, chunks), do: {Enum.reverse(chunks), rest}
+  defp landed?({:incorrect_offset, next_offset}, next_offset, _close), do: true
+  defp landed?(:closed, _next_offset, true), do: true
+  defp landed?(_state, _next_offset, _close), do: false
+
+  defp checkpoint(opts, session_id, offset) do
+    with callback when is_function(callback, 1) <- Keyword.get(opts, :on_checkpoint),
+         {size, mtime} <- Keyword.get(opts, :checkpoint_file) do
+      callback.(%UploadCheckpoint{
+        session_id: session_id,
+        offset: offset,
+        path: Keyword.get(opts, :transfer_path),
+        size: size,
+        mtime: mtime
+      })
+    end
+
+    :ok
+  end
+
+  defp split_full_chunks(data, chunk_size, hold_back),
+    do: split_full_chunks(data, chunk_size, hold_back, [])
+
+  defp split_full_chunks(data, chunk_size, hold_back, chunks)
+       when byte_size(data) > chunk_size or (byte_size(data) == chunk_size and not hold_back) do
+    <<chunk::binary-size(^chunk_size), rest::binary>> = data
+    split_full_chunks(rest, chunk_size, hold_back, [chunk | chunks])
+  end
+
+  defp split_full_chunks(rest, _chunk_size, _hold_back, chunks), do: {Enum.reverse(chunks), rest}
 
   defp binary_chunks(binary, chunk_size) do
     Stream.unfold(binary, fn

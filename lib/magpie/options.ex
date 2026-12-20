@@ -13,6 +13,8 @@ defmodule Magpie.Options do
   ]
   @write [:mode, :if_rev, :autorename, :mute]
   @upload @write ++ [:chunk_size, :session_threshold, :verify, :skip_unchanged, :progress]
+  @resume [:resume, :on_checkpoint]
+  @batch [:max_concurrency, :timeout, :on_progress, :commit]
   @listing [
     :recursive,
     :include_media_info,
@@ -131,7 +133,7 @@ defmodule Magpie.Options do
   def storage!(operation, opts) do
     allowed =
       case operation do
-        :put -> @upload
+        :put -> @upload ++ @resume
         :get -> [:with_headers]
         :download -> [:mkdir_p, :progress, :size]
         :delete -> [:parent_rev]
@@ -149,14 +151,25 @@ defmodule Magpie.Options do
   end
 
   def upload!(opts) do
-    allowed!(opts, (@upload -- [:skip_unchanged]) ++ [:expected_hash])
+    allowed!(opts, (@upload -- [:skip_unchanged]) ++ @resume ++ [:expected_hash])
     values!(opts)
     opts
   end
 
+  @doc "Rejects the resume options where there is no single local file to resume from."
+  def no_resume!(opts, where \\ "for {:file, path} sources") do
+    if Enum.any?(@resume, &Keyword.has_key?(opts, &1)),
+      do: raise(ArgumentError, ":resume and :on_checkpoint are only supported #{where}")
+
+    opts
+  end
+
+  def batch_keys, do: @batch
+
   def batch!(operation, opts) do
     keyword!(opts)
-    storage!(operation, Keyword.drop(opts, [:max_concurrency, :timeout, :on_progress]))
+    storage!(operation, Keyword.drop(opts, @batch))
+    check!(:commit, Keyword.get(opts, :commit, :each) in [:each, :batch])
 
     if Keyword.has_key?(opts, :max_concurrency),
       do:
@@ -219,6 +232,12 @@ defmodule Magpie.Options do
 
       {:progress, value} ->
         callback!(:progress, value)
+
+      {:on_checkpoint, value} ->
+        check!(:on_checkpoint, is_nil(value) or is_function(value, 1))
+
+      {:resume, value} ->
+        check!(:resume, is_nil(value) or is_struct(value, Magpie.UploadCheckpoint))
 
       _ ->
         :ok

@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Uploads that survive failures.
+
+### Added
+
+- `Magpie.Storage.put_many/3` accepts `commit: :batch`: the bytes of every
+  entry are sent concurrently into upload sessions and all files are committed
+  by a single `upload_session/finish_batch_v2` request, instead of one commit
+  per file competing for Dropbox's write lock. Results keep the same shape and
+  order; entries Dropbox reports as not written (`too_many_write_operations`)
+  are committed again by themselves
+- resumable file uploads: `:on_checkpoint` hands a `Magpie.UploadCheckpoint` to
+  the application as an upload session advances, and `:resume` continues from
+  a saved one after a crash or a restart, on `Magpie.Storage.put/4` and
+  `Magpie.Files.upload_file/4`. `Magpie.UploadCheckpoint.dump/1` and `load/1`
+  convert it to and from a JSON-friendly map. A resumed upload is verified
+  against the local file's content hash unless `verify: false` is given
+- `Magpie.Error.too_many_write_operations?/1` and
+  `Magpie.Error.correct_offset/1`
+
+### Changed
+
+- an upload session chunk whose request failed with a timeout, a lost
+  connection, 429 or 5xx is sent again; when the first attempt had reached
+  Dropbox, the `incorrect_offset` answer is recognised and the upload continues
+  without storing the chunk twice. Until now any such failure lost the upload
+- a commit Dropbox refused with a rate limit or `too_many_write_operations` is
+  repeated, for single-request uploads, upload sessions and batches. A commit
+  whose response was lost is still never repeated
+- both follow the client's `:retry` setting (`retry: false` disables them) and
+  emit `[:magpie, :request, :retry]`. See the upgrading guide
+
 ## [0.8.1] - 2026-11-19
 
 Tracks the August–November 2026 Dropbox API spec updates that touch routes

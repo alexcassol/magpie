@@ -86,8 +86,10 @@ client = Magpie.Client.with_options(client,
 `max_retries: 2` allows three attempts in total. `retry: false` disables transient
 retries. The one-time replay after refreshing an expired token is separate.
 Mutations and downloads streamed to disk do not retry transient failures
-automatically. After a write times out, check the remote result before repeating
-it: Dropbox may already have accepted it.
+automatically, with the exception of the upload steps listed under
+[Uploads that survive failures](#uploads-that-survive-failures). After a write
+times out, check the remote result before repeating it: Dropbox may already have
+accepted it.
 
 ## OAuth requests
 
@@ -178,6 +180,82 @@ another file under a different name. Choose options to match the write you want:
 `if_rev` takes precedence over `mode` and always sends a conditional write, even
 with `skip_unchanged: true`. A metadata check cannot enforce the revision at the
 moment the file is written.
+
+## Uploads that survive failures
+
+A write is never repeated blindly, but an upload session gives Magpie enough to
+repeat some steps safely. These retries follow the client's `:retry` setting
+(`retry: false` turns them off) and stay within the execution budget.
+
+| Step | Failure | What Magpie does |
+|---|---|---|
+| Sending a chunk of a session | Timeout, connection loss, 429 or 5xx | Sends it again. If the first attempt had arrived, Dropbox reports the offset right after the chunk and Magpie moves on without storing it twice. |
+| Committing a file (single request, session, or batch) | Rate limit or `too_many_write_operations` | Repeats the commit: Dropbox did not write the file. |
+| Committing a file | Timeout or connection loss | Returns the error. The file may or may not have been written. |
+
+Check the last case with `Magpie.Storage.stat/3`, or pass the saved checkpoint
+to `:resume` as described below: a resumed upload notices that its commit had
+already reached Dropbox.
+
+### Resuming after a restart
+
+Dropbox keeps an upload session for 7 days. For a `{:file, path}` larger than
+`:session_threshold`, `:on_checkpoint` hands you a `Magpie.UploadCheckpoint`
+each time more bytes are safely stored. Save the latest one and pass it back as
+`:resume`; the upload continues from the bytes Dropbox already holds.
+
+```elixir
+saved = MyApp.Backups.checkpoint(job) |> Magpie.UploadCheckpoint.load()
+
+result =
+  Magpie.Storage.put(client, "/Backup/db.dump", {:file, "priv/db.dump"},
+    resume: saved,
+    on_checkpoint: fn checkpoint ->
+      MyApp.Backups.save_checkpoint(job, Magpie.UploadCheckpoint.dump(checkpoint))
+    end
+  )
+
+with {:ok, _metadata} <- result, do: MyApp.Backups.clear_checkpoint(job)
+```
+
+`dump/1` returns a map of strings and integers for JSON or a database column;
+`load/1` returns `nil` for anything it cannot use, and `resume: nil` simply
+starts a new upload. A checkpoint is ignored, and the upload starts over, when
+the destination differs, the local file's size or modification time changed,
+or the session expired.
+
+A resumed upload is compared with the content hash of the whole local file
+after the commit, which reads the file once more; `verify: false` skips the
+check. A mismatch returns `Magpie.IntegrityError`, as `verify: true` does.
+
+Lower `:session_threshold` to make smaller files resumable: at or below it
+(150 MiB by default) a file goes in one request and has nothing to resume.
+
+### Many files at once
+
+Dropbox takes a lock on the account, or on the shared folder, for every file it
+commits. Uploads that commit concurrently compete for it, and Dropbox answers
+some of them with `too_many_write_operations`. `Storage.put_many/3` repeats
+those commits, but the waiting adds up.
+
+`commit: :batch` removes the contention: the bytes of every entry travel
+concurrently into upload sessions, and one request commits all the files.
+
+```elixir
+{:ok, results} =
+  Magpie.Storage.put_many(client, entries,
+    commit: :batch,
+    mode: "overwrite",
+    verify: true
+  )
+
+for {key, {:error, error}} <- results, do: Logger.error("#{key}: #{Exception.message(error)}")
+```
+
+Results keep the shape and order of the default `commit: :each`. The files
+appear in Dropbox together when the commit runs, `:on_progress` is called
+after it, and `:resume`/`:on_checkpoint` are not available. Batches above 1000
+files are committed in consecutive requests.
 
 Storage rejects unsupported or duplicate options and invalid values before I/O.
 Chunk sizes must be positive and at most 150 MiB. The session threshold may be

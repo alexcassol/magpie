@@ -71,8 +71,9 @@ mix test test/dropbox_integration_test.exs --include dropbox
 ```
 
 This test runs only with `--include dropbox`. It creates a unique
-`/magpie-integration-*` folder, checks uploads, revision conflicts, downloads and
-pagination, then deletes that folder. Failed cleanup fails the test. If you kill
+`/magpie-integration-*` folder, checks uploads, revision conflicts, downloads,
+pagination, a batch committed by one request and an upload resumed from its
+checkpoint, then deletes that folder. Failed cleanup fails the test. If you kill
 the test process, you may need to remove the folder yourself.
 
 The test does not try to trigger rate limits. Normal CI runs without Dropbox

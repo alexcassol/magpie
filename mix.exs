@@ -79,6 +79,7 @@ defmodule Magpie.MixProject do
           Magpie.Storage,
           Magpie.Telemetry,
           Magpie.TimeoutError,
+          Magpie.UploadCheckpoint,
           Magpie.Utils
         ],
         "OAuth & tokens": [

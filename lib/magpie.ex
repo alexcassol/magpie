@@ -31,8 +31,13 @@ defmodule Magpie do
         retry: [max_retries: 3, log_level: :warning]
 
   Setting `retry: false` disables automatic retries. A `:delay` integer or
-  one-arity function overrides `Retry-After`/exponential backoff. Mutation
-  routes are never retried automatically, regardless of this setting.
+  one-arity function overrides `Retry-After`/exponential backoff.
+
+  A write is never repeated blindly. The upload flows repeat the steps they
+  can prove safe: a chunk of an upload session, reconciled against the
+  session offset, and a commit Dropbox answered with a rate limit or
+  `too_many_write_operations`. They follow the same setting; every other
+  mutation route is never retried.
 
   Use `Magpie.Client.new/2` or `Magpie.Client.with_options/2` to override
   configuration per client, and `request: [...]` on Storage calls to override

@@ -98,8 +98,14 @@ recovery, Phoenix, background jobs and offline consumer tests.
 - **Production reliability** — selected Dropbox file reads (`download`,
   metadata, temporary links, listings, revisions and search) retry 429 and
   transient 5xx/transport failures with `Retry-After` or exponential backoff;
-  mutating calls are never retried blindly. Telemetry covers request start,
+  writes are never repeated blindly. Telemetry covers request start,
   stop, exception and retry events, plus transfer progress.
+- **Uploads that survive failures** — a chunk whose response was lost is
+  reconciled against the upload session's offset instead of failing the upload
+  or being stored twice; a large file continues after a crash or a deploy from
+  a saved `Magpie.UploadCheckpoint`; and `Storage.put_many(..., commit: :batch)`
+  commits many files in one request, avoiding the `too_many_write_operations`
+  errors that concurrent uploads run into.
 - **Isolated client configuration** — HTTP timeouts, read retry policies and
   execution budgets per client or operation. API errors include attempt counts,
   retry timing and safe diagnostic maps; known scopes can be checked locally.
@@ -159,7 +165,8 @@ the guides:
 - [Phoenix & LiveView uploads](https://magpie.hexdocs.pm/phoenix.html) —
   controllers, `UploadWriter`, direct browser → Dropbox uploads
 - [Configuration and diagnostics](guides/configuration.md) — isolated clients,
-  execution budgets, retries, write contracts and permissions
+  execution budgets, retries, write contracts, resumable and batched uploads,
+  and permissions
 - [Testing](guides/testing.md) — offline helpers and optional Dropbox checks
 - [Incremental listings and webhooks](guides/incremental.md) — saved cursors,
   explicit rebuilds and background processing
