@@ -39,6 +39,10 @@ jobs:
       - run: mix compile --warnings-as-errors
       - run: mix test
 
+      # Fails below the floor set in coveralls.json (100%)
+      - run: mix coveralls
+        if: matrix.elixir == '1.20'
+
       # Coverage upload must not break the build (e.g. coveralls.io hiccups)
       - run: mix coveralls.github
         if: matrix.elixir == '1.20'

@@ -51,7 +51,6 @@ defmodule Magpie.Storage do
   @type source :: {:file, Path.t()} | {:binary, iodata()} | {:stream, Enumerable.t()}
   @type result(value) :: {:ok, value} | {:error, Exception.t() | File.posix()}
 
-  @batch_options Magpie.Options.batch_keys()
   @finish_batch "/files/upload_session/finish_batch_v2"
   @finish_batch_limit 1000
 
@@ -88,7 +87,6 @@ defmodule Magpie.Storage do
 
   defp prepare_put(client, source, opts) do
     {client, opts} = prepare(client, opts, :put)
-    validate_progress!(opts)
     write_mode(opts)
     unless match?({:file, _}, source), do: Magpie.Options.no_resume!(opts)
 
@@ -172,7 +170,6 @@ defmodule Magpie.Storage do
   @spec download(Magpie.Client.t(), binary(), Path.t(), keyword()) :: result(Path.t())
   def download(client, key, destination, opts \\ []) do
     {client, opts} = prepare(client, opts, :download)
-    validate_progress!(opts)
 
     safely(fn ->
       with :ok <- maybe_create_parent(destination, opts),
@@ -405,7 +402,7 @@ defmodule Magpie.Storage do
   def put_many(client, entries, opts \\ []) when is_list(entries) do
     Magpie.Options.batch!(:put, opts)
     {commit, opts} = Keyword.pop(opts, :commit, :each)
-    common_opts = Keyword.drop(opts, @batch_options)
+    common_opts = Keyword.drop(opts, Magpie.Options.batch_keys())
     if commit == :batch, do: Magpie.Options.no_resume!(common_opts, "without commit: :batch")
 
     case commit do
@@ -421,7 +418,7 @@ defmodule Magpie.Storage do
   end
 
   defp put_many_batch(client, entries, opts, common_opts) do
-    callback = progress_callback(opts)
+    callback = Keyword.get(opts, :on_progress)
     {commit_client, _opts} = prepare(client, Keyword.take(common_opts, [:request]), :put)
 
     {:ok, staged} =
@@ -559,7 +556,7 @@ defmodule Magpie.Storage do
   """
   def delete_many(client, keys, opts \\ []) when is_list(keys) do
     Magpie.Options.batch!(:delete, opts)
-    delete_opts = Keyword.drop(opts, @batch_options)
+    delete_opts = Keyword.drop(opts, Magpie.Options.batch_keys())
     batch(keys, opts, :delete, fn key -> {key, delete(client, key, delete_opts)} end)
   end
 
@@ -626,7 +623,7 @@ defmodule Magpie.Storage do
       on_timeout: :kill_task
     ]
 
-    callback = progress_callback(opts)
+    callback = Keyword.get(opts, :on_progress)
 
     results =
       items
@@ -660,34 +657,6 @@ defmodule Magpie.Storage do
   defp batch_key({key, _source}), do: key
   defp batch_key({key, _source, _opts}), do: key
   defp batch_key(key), do: key
-
-  defp progress_callback(opts) do
-    case Keyword.get(opts, :on_progress) do
-      nil ->
-        nil
-
-      callback when is_function(callback, 2) ->
-        callback
-
-      callback ->
-        raise ArgumentError,
-              ":on_progress must be a two-argument function, got: #{inspect(callback)}"
-    end
-  end
-
-  defp validate_progress!(opts) do
-    case Keyword.get(opts, :progress) do
-      nil ->
-        :ok
-
-      callback when is_function(callback, 2) ->
-        :ok
-
-      callback ->
-        raise ArgumentError,
-              ":progress must be a two-argument function, got: #{inspect(callback)}"
-    end
-  end
 
   defp write_mode(opts), do: Magpie.Options.write_mode(opts)
 

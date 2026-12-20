@@ -433,9 +433,11 @@ defmodule Magpie.Files do
     size = byte_size(binary)
     opts = Keyword.put(opts, :transfer_size, size)
 
+    hash_state = opts |> session_hash_state() |> update_hash(binary)
+
     with {:ok, session_id} <- start_session(client, binary, true) do
       notify_progress(opts, size)
-      {:ok, staged(session_id, size, opts, fn -> Metadata.content_hash(binary) end)}
+      {:ok, staged(session_id, size, opts, hash_state)}
     end
   end
 
@@ -447,14 +449,14 @@ defmodule Magpie.Files do
          {:ok, offset, tail, hash_state} <-
            append_stream(client, session_id, 0, enumerable, hash_state, opts, true),
          {:ok, session_id, total} <- close_session(client, session_id, offset, tail, opts) do
-      {:ok, staged(session_id, total, opts, fn -> ContentHash.finalize(hash_state) end)}
+      {:ok, staged(session_id, total, opts, hash_state)}
     end
   end
 
-  defp staged(session_id, offset, opts, hash_fun) do
+  defp staged(session_id, offset, opts, hash_state) do
     content_hash =
       if Keyword.get(opts, :verify, false),
-        do: Keyword.get_lazy(opts, :expected_hash, hash_fun)
+        do: Keyword.get(opts, :expected_hash) || ContentHash.finalize(hash_state)
 
     %{session_id: session_id, offset: offset, content_hash: content_hash}
   end
@@ -550,21 +552,20 @@ defmodule Magpie.Files do
     end
   end
 
+  # Reads the file from `offset` through `IO.binstream/2`, so a failing read
+  # raises as it does for the `File.stream!/2` of an upload that starts at 0.
   defp file_stream_from(local_path, offset, chunk_size) do
     Stream.resource(
       fn ->
-        io = File.open!(local_path, [:read, :binary, :raw])
+        io = File.open!(local_path, [:read, :binary])
         {:ok, _} = :file.position(io, offset)
-        io
+        {io, :unread}
       end,
-      fn io ->
-        case :file.read(io, chunk_size) do
-          {:ok, data} -> {[data], io}
-          :eof -> {:halt, io}
-          {:error, reason} -> raise File.Error, reason: reason, action: "read", path: local_path
-        end
+      fn
+        {io, :unread} -> {IO.binstream(io, chunk_size), {io, :read}}
+        {io, :read} -> {:halt, {io, :read}}
       end,
-      &File.close/1
+      fn {io, _} -> File.close(io) end
     )
   end
 
@@ -715,12 +716,7 @@ defmodule Magpie.Files do
   defp chunk_to_binary(piece) when is_integer(piece) and piece in 0..255, do: <<piece>>
   defp chunk_to_binary(piece), do: IO.iodata_to_binary(piece)
 
-  defp chunk_size(opts) do
-    case Keyword.get(opts, :chunk_size, @default_chunk_size) do
-      size when is_integer(size) and size > 0 -> size
-      size -> raise ArgumentError, ":chunk_size must be a positive integer, got: #{inspect(size)}"
-    end
-  end
+  defp chunk_size(opts), do: Keyword.get(opts, :chunk_size, @default_chunk_size)
 
   defp commit(path, opts) do
     %{
@@ -784,17 +780,8 @@ defmodule Magpie.Files do
       %{direction: :upload, path: Keyword.get(opts, :transfer_path)}
     )
 
-    case Keyword.get(opts, :progress) do
-      nil ->
-        :ok
-
-      callback when is_function(callback, 2) ->
-        callback.(transferred, total)
-
-      callback ->
-        raise ArgumentError,
-              ":progress must be a two-argument function, got: #{inspect(callback)}"
-    end
+    if callback = Keyword.get(opts, :progress), do: callback.(transferred, total)
+    :ok
   end
 
   @doc """

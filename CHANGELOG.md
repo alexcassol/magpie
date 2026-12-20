@@ -53,6 +53,13 @@ Uploads that survive failures.
   `folder_contains_shared_folder` permission-denied reason needs no change
 - removed a leftover release note comment from the 0.8.0 entry
 
+### Tests
+
+- the suite now exercises every line of the library (100% line coverage, up
+  from 94.5%), and CI fails when coverage drops below that (`coveralls.json`).
+  Getting there removed option checks that could never fail, because the
+  same values had already been validated when the options were read
+
 ## [0.8.1] - 2026-11-19
 
 Tracks the August–November 2026 Dropbox API spec updates that touch routes

@@ -127,8 +127,6 @@ defmodule Magpie.Error do
     |> Req.Response.get_retry_after()
   rescue
     _ -> nil
-  catch
-    _, _ -> nil
   end
 
   @doc "Returns whether an error represents a content integrity mismatch."

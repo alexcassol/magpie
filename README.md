@@ -180,7 +180,7 @@ Dropbox credentials. The optional real-account test is excluded by default.
 
 ```sh
 mix test            # run the suite
-mix coveralls       # run with coverage report
+mix coveralls       # run with coverage report; fails below 100%
 ```
 
 ## Origin

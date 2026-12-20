@@ -90,8 +90,7 @@ defmodule Magpie.Telemetry do
     delay =
       case Keyword.get(config, :delay) do
         nil ->
-          retry_after(response) ||
-            trunc(Integer.pow(2, min(count, 20)) * 1000 * (1 - 0.1 * :rand.uniform()))
+          retry_after(response) || Magpie.Retry.backoff(count)
 
         fun when is_function(fun, 1) ->
           fun.(count)

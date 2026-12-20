@@ -90,13 +90,14 @@ defmodule Magpie.Retry do
     end
   end
 
-  defp configured_delay(nil, outcome, count),
-    do: retry_after(outcome) || trunc(Integer.pow(2, min(count, 20)) * 1000 * jitter())
+  defp configured_delay(nil, outcome, count), do: retry_after(outcome) || backoff(count)
 
   defp configured_delay(fun, _outcome, count) when is_function(fun, 1), do: valid!(fun.(count))
   defp configured_delay(ms, _outcome, _count), do: valid!(ms)
 
-  defp jitter, do: 1 - 0.1 * :rand.uniform()
+  @doc "Exponential backoff in milliseconds, shortened by up to 10% of jitter."
+  def backoff(count),
+    do: trunc(Integer.pow(2, min(count, 20)) * 1000 * (1 - 0.1 * :rand.uniform()))
 
   defp valid!(delay) when is_integer(delay) and delay >= 0, do: delay
   defp valid!(_), do: raise(ArgumentError, "invalid retry delay")
