@@ -38,6 +38,12 @@ Uploads that survive failures.
 - both follow the client's `:retry` setting (`retry: false` disables them) and
   emit `[:magpie, :request, :retry]`. See the upgrading guide
 
+### Removed
+
+- **Breaking:** `Files.create_folder_to_struct/2`,
+  `delete_folder_to_struct/2` and the `Magpie.Folder` struct, deprecated since
+  0.4.0. `create_folder/2` and `delete_folder/2` return typed metadata
+
 ### Documentation
 
 - tracks the December 2026 Dropbox API spec update, the only one since 0.8.1
@@ -325,7 +331,7 @@ every affected call with the 0.3 and 0.4 versions side by side.
 
 ### Deprecated
 
-- `Magpie.Files.create_folder_to_struct/2`, `delete_folder_to_struct/2` and
+- `Files.create_folder_to_struct/2`, `delete_folder_to_struct/2` and
   the `Magpie.Folder` struct they build — `create_folder/2` and
   `delete_folder/2` return the richer typed metadata themselves now
 

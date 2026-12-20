@@ -111,7 +111,6 @@ defmodule Magpie.MixProject do
         Structs: [
           Magpie.Account,
           Magpie.Allocation,
-          Magpie.Folder,
           Magpie.Name,
           Magpie.SharedLink,
           Magpie.SpaceUsage

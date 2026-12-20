@@ -17,6 +17,14 @@ shape, but two things can show up in an application or its tests:
   with `retry: false` to keep one request per step, or with
   `retry: [delay: 0]` to exercise the retries without waiting.
 
+Removed, after warning at compile time since 0.4.0:
+
+- `Files.create_folder_to_struct/2` and `delete_folder_to_struct/2`.
+  Call `create_folder/2` and `delete_folder/2`, which return
+  `Magpie.FolderMetadata` (or `Magpie.FileMetadata` for a deleted file).
+- the `Magpie.Folder` struct those two built. Its fields `id`, `name`,
+  `path_display` and `path_lower` have the same names on the metadata structs.
+
 `Storage.put_many/3` behaves as before unless you pass `commit: :batch`, which
 is the better choice whenever many files go to the same account: see
 [Many files at once](configuration.md#many-files-at-once).
@@ -386,11 +394,10 @@ on calls that only ever return files (`upload`, `upload_file`, `finish_data`,
 
 ## Deprecated
 
-- `Magpie.Files.create_folder_to_struct/2` and `delete_folder_to_struct/2`
-  still return the legacy `%Magpie.Folder{}`, but emit a deprecation warning
-  at compile time. Use `create_folder/2` and `delete_folder/2` directly —
-  they return the richer `Magpie.FolderMetadata` now.
-- `Magpie.Folder` is kept only for those two functions.
+- `Files.create_folder_to_struct/2`, `delete_folder_to_struct/2` and
+  the legacy `%Magpie.Folder{}` they returned were deprecated in 0.4.0 and
+  have since been removed. Use `create_folder/2` and `delete_folder/2`
+  directly — they return the richer `Magpie.FolderMetadata`.
 
 ## Keeping the raw maps
 

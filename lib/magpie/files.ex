@@ -9,7 +9,6 @@ defmodule Magpie.Files do
   `copy/3`, `move/3`) are unwrapped, so the struct is the whole result.
   """
   import Magpie
-  import Magpie.Utils
   alias Magpie.Client
   alias Magpie.ContentHash
   alias Magpie.IntegrityError
@@ -43,22 +42,6 @@ defmodule Magpie.Files do
   end
 
   @doc """
-  Same as `create_folder/2` but returns `{:ok, %Magpie.Folder{}}`.
-
-  Deprecated: `create_folder/2` itself returns a typed
-  `Magpie.FolderMetadata` since 0.4.0.
-  """
-  @deprecated "create_folder/2 now returns a Magpie.FolderMetadata struct"
-  @spec create_folder_to_struct(Client.t(), binary) ::
-          {:ok, Magpie.Folder.t()} | {:error, Magpie.Error.t()}
-  def create_folder_to_struct(client, path) do
-    case create_folder(client, path) do
-      {:ok, metadata} -> {:ok, legacy_folder(metadata)}
-      {:error, error} -> {:error, error}
-    end
-  end
-
-  @doc """
   Delete the file or folder at a given path.
   If the path is a folder, all its contents will be deleted too.
   A successful response indicates that the file or folder was deleted.
@@ -85,27 +68,6 @@ defmodule Magpie.Files do
     |> post("/files/delete_v2", body)
     |> Metadata.map_ok(&Metadata.unwrap/1)
   end
-
-  @doc """
-  Same as `delete_folder/2` but returns `{:ok, %Magpie.Folder{}}`.
-
-  Deprecated: `delete_folder/2` itself returns typed metadata since 0.4.0.
-  """
-  @deprecated "delete_folder/2 now returns a Magpie.FileMetadata or Magpie.FolderMetadata struct"
-  @spec delete_folder_to_struct(Client.t(), binary) ::
-          {:ok, Magpie.Folder.t()} | {:error, Magpie.Error.t()}
-  def delete_folder_to_struct(client, path) do
-    case delete_folder(client, path) do
-      {:ok, metadata} -> {:ok, legacy_folder(metadata)}
-      {:error, error} -> {:error, error}
-    end
-  end
-
-  # The legacy `Magpie.Folder` carries a subset of the typed metadata fields.
-  defp legacy_folder(%{name: name, id: id, path_display: path_display, path_lower: path_lower}),
-    do: %Magpie.Folder{id: id, name: name, path_display: path_display, path_lower: path_lower}
-
-  defp legacy_folder(other) when is_map(other), do: to_struct(%Magpie.Folder{}, other)
 
   @doc """
   Copy a file or folder to a different location in the user's Dropbox.

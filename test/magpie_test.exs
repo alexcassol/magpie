@@ -278,41 +278,6 @@ defmodule MagpieTest do
   end
 
   describe "struct helpers" do
-    # The legacy helpers are deprecated; `apply/3` keeps the suite free of
-    # compile-time deprecation warnings while still exercising them.
-    test "Files.create_folder_to_struct/2 returns a legacy Folder struct" do
-      Req.Test.stub(Magpie, fn conn ->
-        Req.Test.json(conn, %{
-          "metadata" => %{"id" => "id:1", "name" => "Backup", "path_lower" => "/backup"}
-        })
-      end)
-
-      assert {:ok, %Magpie.Folder{id: "id:1", name: "Backup", path_lower: "/backup"}} =
-               apply(Magpie.Files, :create_folder_to_struct, [@client, "/Backup"])
-    end
-
-    test "Files.delete_folder_to_struct/2 returns a legacy Folder struct for files too" do
-      Req.Test.stub(Magpie, fn conn ->
-        Req.Test.json(conn, %{
-          "metadata" => %{".tag" => "file", "id" => "id:2", "name" => "a.txt", "rev" => "1"}
-        })
-      end)
-
-      assert {:ok, %Magpie.Folder{id: "id:2", name: "a.txt"}} =
-               apply(Magpie.Files, :delete_folder_to_struct, [@client, "/a.txt"])
-    end
-
-    test "Files.delete_folder_to_struct/2 returns an error tuple on failure" do
-      Req.Test.stub(Magpie, fn conn ->
-        conn
-        |> Plug.Conn.put_status(409)
-        |> Req.Test.json(%{"error_summary" => "path_lookup/not_found/"})
-      end)
-
-      assert {:error, %Magpie.Error{status: 409}} =
-               apply(Magpie.Files, :delete_folder_to_struct, [@client, "/x"])
-    end
-
     test "Sharing.create_shared_link_to_struct/2 returns a SharedLink struct" do
       Req.Test.stub(Magpie, fn conn ->
         Req.Test.json(conn, %{"url" => "https://dbx/s/x", "path" => "/x"})
@@ -353,10 +318,10 @@ defmodule MagpieTest do
 
   describe "Utils" do
     test "to_struct/2 fills only known fields" do
-      attrs = %{"name" => "Backup", "unknown" => "x"}
+      attrs = %{"url" => "https://dbx/s/x", "unknown" => "x"}
 
-      assert %Magpie.Folder{name: "Backup", id: nil} =
-               Magpie.Utils.to_struct(%Magpie.Folder{}, attrs)
+      assert %Magpie.SharedLink{url: "https://dbx/s/x", path: nil} =
+               Magpie.Utils.to_struct(%Magpie.SharedLink{}, attrs)
     end
 
     test "get_header/2 returns the first matching header value" do
