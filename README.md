@@ -173,6 +173,11 @@ the guides:
 - [Upgrading](https://magpie.hexdocs.pm/upgrading.html) — 0.8 → 0.9 notes, 0.7 → 0.8 migration,
   0.7 contracts and every 0.4 call whose result changed with typed metadata
 
+## Roadmap
+
+Planned work, and what is deliberately out of scope, is in the
+[roadmap](https://github.com/alexcassol/magpie/blob/main/ROADMAP.md).
+
 ## Development
 
 The default suite uses `Req.Test` stubs and a loopback HTTP server; it needs no

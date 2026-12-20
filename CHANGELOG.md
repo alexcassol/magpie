@@ -54,6 +54,8 @@ Uploads that survive failures.
   error tags. Both arrive in `%Magpie.Error{}` like any other tag; the new
   `folder_contains_shared_folder` permission-denied reason needs no change
 - removed a leftover release note comment from the 0.8.0 entry
+- `ROADMAP.md` is back in the repository: what is planned next, what is
+  undecided and what stays out of scope
 
 ### Tests
 
